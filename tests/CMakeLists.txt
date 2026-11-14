@@ -18,4 +18,5 @@ tg_add_test(tg_test_recovery test_recovery.cpp)
 tg_add_test(tg_test_persistence test_persistence.cpp)
 tg_add_test(tg_test_features test_features.cpp)
 tg_add_test(tg_test_property test_property.cpp)
+tg_add_test(tg_test_regression test_regression.cpp)
 

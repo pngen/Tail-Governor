@@ -189,11 +189,11 @@ void TailGovernor::advance_epoch() {
 }
 
 void TailGovernor::set_resource_generation(ResourceGeneration g) { TG_LOCK(); impl_->resource_gen = g; }
-void TailGovernor::set_queue_generation(QueueGeneration g) { impl_->queue_gen = g; }
+void TailGovernor::set_queue_generation(QueueGeneration g) { TG_LOCK(); impl_->queue_gen = g; }
 void TailGovernor::set_batch_generation(BatchGeneration g) { TG_LOCK(); impl_->batch_gen = g; }
-void TailGovernor::set_recovery_generation(RecoveryGeneration g) { impl_->recovery_gen = g; }
-void TailGovernor::set_topology_generation(TopologyGeneration g) { impl_->topology_gen = g; }
-void TailGovernor::set_engine_incarnation(EngineIncarnationId e) { impl_->engine_inc = e; }
+void TailGovernor::set_recovery_generation(RecoveryGeneration g) { TG_LOCK(); impl_->recovery_gen = g; }
+void TailGovernor::set_topology_generation(TopologyGeneration g) { TG_LOCK(); impl_->topology_gen = g; }
+void TailGovernor::set_engine_incarnation(EngineIncarnationId e) { TG_LOCK(); impl_->engine_inc = e; }
 
 void TailGovernor::set_resource_facts(const ResourceFacts& facts) { TG_LOCK(); impl_->facts = facts; }
 const ResourceFacts& TailGovernor::resource_facts() const { return impl_->facts; }
@@ -710,7 +710,10 @@ Status TailGovernor::load(const std::string& path) {
     if (stored_crc != calc_crc) return Status(StatusCode::PERSISTENCE_CORRUPT, "checksum mismatch");
 
     Reader r{file.data() + 20, static_cast<std::size_t>(body_len), 0, true};
-    (void)r.u64();  // saved CoordinatorEpoch (caller controls the post-restart epoch)
+    // Saved CoordinatorEpoch: the caller chooses the post-restart epoch, but it
+    // never falls below the persisted one, so advancing it after a restart moves
+    // past every epoch issued before (also across repeated restarts).
+    const std::uint64_t saved_epoch = r.u64();
     TailPolicy newPol;
     newPol.id = TailPolicyId(r.u64());
     newPol.generation = TailPolicyGeneration(r.u64());
@@ -782,6 +785,7 @@ Status TailGovernor::load(const std::string& path) {
     impl_->next_eval_id = r.u64();
     impl_->next_int_id = r.u64();
     if (!r.ok) return Status(StatusCode::PERSISTENCE_CORRUPT, "truncated body");
+    if (saved_epoch > impl_->cfg.epoch.value()) impl_->cfg.epoch = CoordinatorEpoch(saved_epoch);
     return Status();
 }
 
@@ -801,6 +805,10 @@ Result<Intervention> TailGovernor::authorize(const Intervention& proposed) {
         std::int64_t elapsed = impl_->now() - it->second;
         if (elapsed < obj->cool_down.nanos()) return Result<Intervention>::err(StatusCode::INVALID_INPUT, "intervention cooldown active");
     }
+    // A proposal never replaces an intervention already on record (which could
+    // revive a cancelled, superseded or completed one).
+    if (proposed.id != InterventionId(0) && impl_->interventions.count(proposed.id))
+        return Result<Intervention>::err(StatusCode::INVALID_INPUT, "intervention id already exists");
     Intervention out = proposed;
     out.status = InterventionStatus::AUTHORIZED;
     if (out.id == InterventionId(0)) out.id = InterventionId(impl_->next_int_id++);
@@ -818,6 +826,10 @@ Result<Intervention> TailGovernor::dispatch(InterventionId id) {
     if (it == impl_->interventions.end()) return Result<Intervention>::err(StatusCode::INVALID_INPUT, "unknown intervention");
     Intervention& inv = it->second;
     if (inv.status != InterventionStatus::AUTHORIZED) return Result<Intervention>::err(StatusCode::INVALID_INPUT, "must be AUTHORIZED to dispatch");
+    if (inv.expiry_at_ns > 0 && impl_->now() >= inv.expiry_at_ns) {
+        inv.status = InterventionStatus::EXPIRED;
+        return Result<Intervention>::err(StatusCode::STALE_AUTHORITY, "intervention expired before dispatch");
+    }
     const TailObjective* obj = impl_->find_objective(inv.objective);
     if (!obj || !obj->enabled) { inv.status = InterventionStatus::FAILED; return Result<Intervention>::err(StatusCode::OBJECTIVE_INACTIVE, "objective no longer active"); }
     AuthorityContext cur = impl_->current_authority(*obj);
@@ -847,6 +859,9 @@ PostOutcome TailGovernor::record_outcome(InterventionId id, PostOutcome outcome)
     if (it == impl_->interventions.end()) return PostOutcome::OUTCOME_UNKNOWN;
     Intervention& inv = it->second;
     if (inv.is_terminal()) return PostOutcome::OUTCOME_UNKNOWN;
+    // Post-action outcomes exist only for interventions that were dispatched.
+    if (inv.status != InterventionStatus::DISPATCHED && inv.status != InterventionStatus::ACKNOWLEDGED)
+        return PostOutcome::OUTCOME_UNKNOWN;
     switch (outcome) {
         case PostOutcome::EFFECTIVE: inv.status = InterventionStatus::EFFECTIVE; break;
         case PostOutcome::PARTIALLY_EFFECTIVE: inv.status = InterventionStatus::INEFFECTIVE; break;
@@ -988,6 +1003,7 @@ Result<InterventionDecision> TailGovernor::decide() {
 void TailGovernor::begin_shutdown() { TG_LOCK(); impl_->shutting_down = true; }
 
 const std::vector<Intervention>& TailGovernor::intervention_history() const {
+    TG_LOCK();
     // collect sorted
     static thread_local std::vector<Intervention> scratch;
     scratch.clear();
@@ -996,8 +1012,8 @@ const std::vector<Intervention>& TailGovernor::intervention_history() const {
 }
 
 const std::vector<TailEvaluation>& TailGovernor::evaluations() const { return impl_->evaluations; }
-CoordinatorEpoch TailGovernor::epoch() const { return impl_->cfg.epoch; }
-std::size_t TailGovernor::window_count() const { return impl_->windows.size(); }
+CoordinatorEpoch TailGovernor::epoch() const { TG_LOCK(); return impl_->cfg.epoch; }
+std::size_t TailGovernor::window_count() const { TG_LOCK(); return impl_->windows.size(); }
 
 std::optional<ObservationWindow> TailGovernor::window_copy(TailObjectiveId objective, RequestClassId cls) const {
     TG_LOCK();
@@ -1007,6 +1023,7 @@ std::optional<ObservationWindow> TailGovernor::window_copy(TailObjectiveId objec
 }
 
 std::vector<TailEvaluation> TailGovernor::inspect_window(TailObjectiveId objective, RequestClassId cls) {
+    TG_LOCK();
     const TailObjective* obj = impl_->find_objective(objective);
     if (!obj) return {};
     auto w = window_copy(objective, cls);

@@ -553,16 +553,20 @@ int run_coordinator(int port_arg, const std::string& statefile, const std::strin
     bool ok_a = hop(asock.fd), ok_b = hop(bsock.fd);
     record("SCENARIO_ACCEPT_WORKERS", ok_a && ok_b);
     HelloInfo hA, hB;
-    bool ha = ok_a && read_hello(asock.fd, hA) && hA.name == "A";
-    bool hb = ok_b && read_hello(bsock.fd, hB) && hB.name == "B";
+    bool r1 = ok_a && read_hello(asock.fd, hA);
+    bool r2 = ok_b && read_hello(bsock.fd, hB);
+    // The two worker processes connect in arbitrary order: identify each
+    // connection by its HELLO, as the resumed coordinator does.
+    if (r1 && r2 && hA.name == "B" && hB.name == "A") { std::swap(asock.fd, bsock.fd); std::swap(hA, hB); }
+    bool ha = r1 && hA.name == "A";
+    bool hb = r2 && hB.name == "B";
     record("SCENARIO_WORKER_HELLO", ha && hb);
     if (ha) g.register_worker(WorkerId(100), WorkerBootId(1));
     if (hb) g.register_worker(WorkerId(200), WorkerBootId(1));
 
     record("SCENARIO_A_QUEUE_TAIL", ha && hb && scenario_a(asock.fd, bsock.fd, g));
     record("SCENARIO_B_WORKER_KILL", ha && scenario_b(asock.fd, g, a_child));
-    Child a2;
-    a_child.proc = nullptr;
+    Child a2;  // a_child keeps its handle: terminated on exit even if scenario B did not run
     Sock a2sock;
     bool fresh = false;
     if (spawn_worker("A", "127.0.0.1", port, 2, a2)) {
