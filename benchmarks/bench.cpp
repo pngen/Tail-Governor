@@ -24,6 +24,7 @@ int main() {
         TailPolicy p; p.id=TailPolicyId(1); p.generation=TailPolicyGeneration(1); p.objectives.push_back(o);
         g.set_policy(p); g.register_worker(WorkerId(1), WorkerBootId(1));
 
+        std::size_t taken = 0;
         double t0 = now_s();
         for (std::size_t i = 0; i < n; ++i) {
             RequestLatency r; r.request_id=RequestId(i+1); r.request_class=RequestClassId(0);
@@ -33,7 +34,7 @@ int main() {
             std::int64_t lat = (i % 50 == 0) ? 12'000'000 : 2'000'000;
             r.completion_ns=r.arrival_ns+lat; r.publication_ns=r.completion_ns; r.captured_ns=r.publication_ns;
             r.total_latency=Duration(lat); r.status=RequestStatus::SUCCESS;
-            g.ingest(r);
+            if (g.ingest(r).ok()) ++taken;
         }
         double t1 = now_s();
 
@@ -44,6 +45,10 @@ int main() {
         auto dec = g.decide();
         double t5 = now_s();
 
+        if (taken != n || !ev || ev->state != TailState::VIOLATING || !dec) {
+            std::printf("N=%-8zu FAILED: %zu of %zu samples taken, state=%s\n", n, taken, n, ev ? to_string(ev->state) : "-");
+            return 1;
+        }
         std::printf("N=%-8zu ingest=%8.3fs (%.0f req/s)  eval=%8.4fs  decide=%8.4fs  state=%s\n",
             n, t1 - t0, static_cast<double>(n) / (t1 - t0), t3 - t2, t5 - t4,
             ev ? to_string(ev->state) : "-");

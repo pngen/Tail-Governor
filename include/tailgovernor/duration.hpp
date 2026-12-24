@@ -31,13 +31,15 @@ public:
     constexpr bool is_zero() const noexcept { return ns_ == 0; }
 
     Duration operator+(Duration o) const noexcept {
-        auto r = ns_ + o.ns_;
         // saturate on overflow rather than UB; but boundaries should have rejected
-        return Duration(r < ns_ ? std::numeric_limits<value_type>::max() : r);
+        if (o.ns_ > 0 && ns_ > std::numeric_limits<value_type>::max() - o.ns_) return Duration(std::numeric_limits<value_type>::max());
+        if (o.ns_ < 0 && ns_ < std::numeric_limits<value_type>::min() - o.ns_) return Duration(std::numeric_limits<value_type>::min());
+        return Duration(ns_ + o.ns_);
     }
     Duration operator-(Duration o) const noexcept {
-        auto r = ns_ - o.ns_;
-        return Duration(r > ns_ ? std::numeric_limits<value_type>::min() : r);
+        if (o.ns_ < 0 && ns_ > std::numeric_limits<value_type>::max() + o.ns_) return Duration(std::numeric_limits<value_type>::max());
+        if (o.ns_ > 0 && ns_ < std::numeric_limits<value_type>::min() + o.ns_) return Duration(std::numeric_limits<value_type>::min());
+        return Duration(ns_ - o.ns_);
     }
 
     constexpr friend bool operator==(Duration a, Duration b) noexcept = default;

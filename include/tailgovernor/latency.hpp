@@ -97,6 +97,17 @@ struct RequestLatency {
 
     bool has_publication() const noexcept { return publication_ns > 0; }
 
+    // The lifecycle timestamps that are present follow one another.
+    bool lifecycle_ordered() const noexcept {
+        std::int64_t last = arrival_ns;
+        for (const std::int64_t t : {admission_ns, dispatch_ns, execution_start_ns, completion_ns, publication_ns}) {
+            if (t == 0) continue;
+            if (t < last) return false;
+            last = t;
+        }
+        return true;
+    }
+
     // Only authoritative successful completions are valid tail evidence.
     bool is_authoritative_completion() const noexcept {
         return status == RequestStatus::SUCCESS && has_publication() && publication_ns >= completion_ns;

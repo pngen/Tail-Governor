@@ -62,7 +62,7 @@ struct TailExplanation {
 // Configuration for a TailGovernor instance. Only the fields needed to fence
 // decisions are required; runtime generations are optional.
 struct GovernorConfig {
-    ClockPtr clock;
+    ClockPtr clock;                       // none: the system clock
     CoordinatorEpoch epoch = CoordinatorEpoch(0);
     ServiceId service = ServiceId(0);
     ServiceGeneration service_generation = ServiceGeneration(0);
@@ -70,10 +70,10 @@ struct GovernorConfig {
     WorkloadGeneration workload_generation = WorkloadGeneration(0);
 
     // Resource discipline: hard bounds.
-    std::size_t max_services = 256;
-    std::size_t max_classes_per_objective = 1024;
-    std::size_t max_pending_interventions = 4096;
-    std::size_t max_history = 100000;
+    std::size_t max_services = 256;                 // a governor governs one service; kept for its owner
+    std::size_t max_classes_per_objective = 1024;   // request classes with a window of their own; the class an objective is scoped to always has one
+    std::size_t max_pending_interventions = 4096;   // authorized interventions without an outcome
+    std::size_t max_history = 100000;               // finished interventions, evaluations, and at least this many request ids
 };
 
 // Tail Governor: the specialized runtime that governs p95/p99/p999 tail latency.
@@ -91,20 +91,26 @@ public:
     ~TailGovernor();
 
     // ---- worker authority fencing ----
+    // A boot that another one has replaced does not come back.
     Status register_worker(WorkerId id, WorkerBootId boot);
     Status unregister_worker(WorkerId id);
 
     // ---- policy / objectives ----
-    void set_policy(TailPolicy policy);
+    // A malformed policy, or an older generation of the current one, is refused and
+    // changes nothing.
+    Status set_policy(TailPolicy policy);
+    // Stays valid as long as the governor, also after the next set_policy.
     const TailPolicy& policy() const;
 
     // ---- runtime generation advancement (advance then reject old authority) ----
     void advance_epoch();                                   // coordinator restart
-    void set_resource_generation(ResourceGeneration g);
-    void set_queue_generation(QueueGeneration g);
-    void set_batch_generation(BatchGeneration g);
-    void set_recovery_generation(RecoveryGeneration g);
-    void set_topology_generation(TopologyGeneration g);
+    // A generation only advances: an earlier one is refused, since it would make the
+    // authority issued under it current again.
+    Status set_resource_generation(ResourceGeneration g);
+    Status set_queue_generation(QueueGeneration g);
+    Status set_batch_generation(BatchGeneration g);
+    Status set_recovery_generation(RecoveryGeneration g);
+    Status set_topology_generation(TopologyGeneration g);
     void set_engine_incarnation(EngineIncarnationId e);
 
     // ---- evidence ingestion (authoritative completed work only) ----
@@ -112,7 +118,7 @@ public:
 
     // ---- resource facts for feasibility decisions ----
     void set_resource_facts(const ResourceFacts& facts);
-    const ResourceFacts& resource_facts() const;
+    ResourceFacts resource_facts() const;
 
     // ---- evaluation ----
     Result<TailEvaluation> evaluate(const TailObjectiveId& id);
@@ -126,7 +132,7 @@ public:
     Result<Intervention> dispatch(InterventionId id);
     Status acknowledge(InterventionId id);
     PostOutcome record_outcome(InterventionId id, PostOutcome outcome);
-    Status cancel(InterventionId id);
+    Status cancel(InterventionId id);   // ok only when the intervention is cancelled
     Status supersede(InterventionId id, const std::string& reason = {});
 
     // ---- persistence (versioned + integrity checked) ----
@@ -137,8 +143,8 @@ public:
     void begin_shutdown();
 
     // ---- inspection ----
-    const std::vector<Intervention>& intervention_history() const;
-    const std::vector<TailEvaluation>& evaluations() const;
+    std::vector<Intervention> intervention_history() const;   // in the order of their ids
+    std::vector<TailEvaluation> evaluations() const;
     CoordinatorEpoch epoch() const;
     std::size_t window_count() const;
 

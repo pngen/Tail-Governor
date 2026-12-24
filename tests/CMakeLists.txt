@@ -19,4 +19,5 @@ tg_add_test(tg_test_persistence test_persistence.cpp)
 tg_add_test(tg_test_features test_features.cpp)
 tg_add_test(tg_test_property test_property.cpp)
 tg_add_test(tg_test_regression test_regression.cpp)
+tg_add_test(tg_test_contract test_contract.cpp)
 

@@ -180,6 +180,11 @@ struct Intervention {
     std::int64_t expiry_at_ns = 0;       // 0 => never
     std::string reason;
 
+    // The evaluation this intervention answers. When set, it must be the latest one of
+    // the objective when the intervention is authorized.
+    EvaluationId source_evaluation = EvaluationId(0);
+    EvaluationGeneration source_evaluation_generation = EvaluationGeneration(0);
+
     bool is_terminal() const noexcept {
         switch (status) {
             case InterventionStatus::EFFECTIVE:

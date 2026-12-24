@@ -5,6 +5,11 @@
 
 using namespace tailgovernor;
 
+static bool g_good = true;
+static void expect(bool good, const char* what) {
+    if (!good) { std::printf("FAILED: %s\n", what); g_good = false; }
+}
+
 static TailGovernor mk_gov(std::int64_t base) {
     auto clk = std::make_shared<TestClock>(base);
     GovernorConfig gc; gc.clock = clk; gc.epoch = CoordinatorEpoch(1);
@@ -35,7 +40,7 @@ static void feed_simple(TailGovernor& g, std::uint64_t n, std::int64_t fast_ns, 
         std::int64_t qn = (lat >= slow_ns && slow_ns > 0 && slow_count > 0) ? (slow_ns - 2'000'000) : 0;
         if (qn > 0) r.phases.push_back({Phase::QUEUE_WAIT, Duration(qn)});
         r.phases.push_back({Phase::EXECUTION, Duration(lat - qn)});
-        g.ingest(r);
+        expect(g.ingest(r).ok(), "ingest");
     }
 }
 
@@ -44,25 +49,29 @@ int main() {
     { TailGovernor g = mk_gov(1'000'000'000); TailPolicy p; p.id=TailPolicyId(1); p.generation=TailPolicyGeneration(1); p.objectives.push_back(p99(10'000'000)); g.set_policy(p);
       feed_simple(g, 200, 2'000'000, 2'000'000, 0);
       auto e = g.evaluate(TailObjectiveId(1));
-      std::printf("[basic p99] state=%s observed=%lldns (target=10ms)\n", to_string(e->state), (long long)e->observed.nanos()); }
+      std::printf("[basic p99] state=%s observed=%lldns (target=10ms)\n", to_string(e->state), (long long)e->observed.nanos());
+      expect(e->state == TailState::HEALTHY, "basic p99"); }
     // 2. p50 stable, p99 bad
     { TailGovernor g = mk_gov(1'000'000'000); TailPolicy p; p.id=TailPolicyId(1); p.generation=TailPolicyGeneration(1); p.objectives.push_back(p99(10'000'000)); g.set_policy(p);
       feed_simple(g, 200, 2'000'000, 15'000'000, 10);
       auto e = g.evaluate(TailObjectiveId(1));
       std::printf("[stable p50 / bad p99] state=%s p50=%lldns p99=%lldns amp(p99/p50)=%.1f\n",
         to_string(e->state), (long long)(e->p50 ? e->p50->nanos() : 0), (long long)e->observed.nanos(),
-        e->amplification.p99_over_p50 ? *e->amplification.p99_over_p50 : -1.0); }
+        e->amplification.p99_over_p50 ? *e->amplification.p99_over_p50 : -1.0);
+      expect(e->state == TailState::VIOLATING && e->p50 && e->p50->nanos() == 2'000'000, "stable p50 / bad p99"); }
     // 3. p999 insufficient samples
     { TailGovernor g = mk_gov(1'000'000'000); TailObjective o = p99(10'000'000); o.percentile = Percentile(99.9); TailPolicy p; p.id=TailPolicyId(1); p.generation=TailPolicyGeneration(1); p.objectives.push_back(o); g.set_policy(p);
       feed_simple(g, 10, 2'000'000, 2'000'000, 0);
       auto e = g.evaluate(TailObjectiveId(1));
-      std::printf("[p999 insufficient] samples=%llu state=%s\n", (unsigned long long)e->sample_count, to_string(e->state)); }
+      std::printf("[p999 insufficient] samples=%llu state=%s\n", (unsigned long long)e->sample_count, to_string(e->state));
+      expect(e->state == TailState::INSUFFICIENT_EVIDENCE, "p999 insufficient"); }
     // 4. queue-tail attribution
     { TailGovernor g = mk_gov(1'000'000'000); TailPolicy p; p.id=TailPolicyId(1); p.generation=TailPolicyGeneration(1); p.objectives.push_back(p99(10'000'000)); g.set_policy(p);
       feed_simple(g, 200, 2'000'000, 15'000'000, 20);
       auto e = g.evaluate(TailObjectiveId(1));
       const char* cause = e->causes.empty() ? "UNKNOWN" : to_string(e->causes[0].category);
-      std::printf("[queue tail] cause=%s intervention=%s\n", cause, to_string(e->selected_intervention)); }
+      std::printf("[queue tail] cause=%s intervention=%s\n", cause, to_string(e->selected_intervention));
+      expect(!e->causes.empty() && e->causes[0].category == TailCauseCategory::QUEUEING && e->selected_intervention == InterventionType::BOUND_QUEUE_WAIT, "queue tail"); }
     // 5. stale intervention
     { TailGovernor g = mk_gov(1'000'000'000); TailPolicy p; p.id=TailPolicyId(1); p.generation=TailPolicyGeneration(1); p.objectives.push_back(p99(10'000'000)); g.set_policy(p);
       auto ev = g.evaluate(TailObjectiveId(1));
@@ -70,11 +79,18 @@ int main() {
       prop.objective_generation=TailObjectiveGeneration(1); prop.authority=ev->authority; prop.status=InterventionStatus::PROPOSED;
       auto a = g.authorize(prop);
       if (a.is_ok()) { p.generation=TailPolicyGeneration(9); g.set_policy(p); auto d = g.dispatch(a->id);
-        std::printf("[stale intervention] dispatch=%s code=%s\n", d.is_ok()?"ok":"rejected", d.is_ok()?"-":to_string(d.error().code)); } }
+        std::printf("[stale intervention] dispatch=%s code=%s\n", d.is_ok()?"ok":"rejected", d.is_ok()?"-":to_string(d.error().code));
+        expect(!d.is_ok() && d.error().code == StatusCode::STALE_AUTHORITY, "stale intervention"); }
+      else expect(false, "stale intervention: not authorized"); }
     // 6. post-action verification
     { TailGovernor g = mk_gov(1'000'000'000); TailPolicy p; p.id=TailPolicyId(1); p.generation=TailPolicyGeneration(1); p.objectives.push_back(p99(10'000'000)); g.set_policy(p);
       feed_simple(g, 200, 2'000'000, 15'000'000, 20);
-      auto e = g.evaluate(TailObjectiveId(1));
-      std::printf("[post-action] state before=%s intervention=%s (ack is not effect)\n", to_string(e->state), to_string(e->selected_intervention)); }
-    return 0;
+      auto d = g.decide();
+      expect(d.is_ok() && d->would_act, "post-action: authorized");
+      const InterventionId id = d->intervention.id;
+      expect(g.dispatch(id).is_ok() && g.acknowledge(id).ok(), "post-action: dispatched and acknowledged");
+      std::printf("[post-action] state before=%s intervention=%s status=%s (ack is not effect)\n", to_string(d->evaluation.state),
+        to_string(d->intervention.type), to_string(g.intervention_history().back().status));
+      expect(g.intervention_history().back().status == InterventionStatus::ACKNOWLEDGED, "post-action: ack is not effect"); }
+    return g_good ? 0 : 1;
 }

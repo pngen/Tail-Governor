@@ -96,8 +96,8 @@ struct TailCause {
     TailCauseCategory category = TailCauseCategory::UNKNOWN;
     Attribution attribution = Attribution::UNKNOWN_CAUSE;
     double confidence = 0.0;     // in [0,1]
-    Duration excess = Duration(0);  // above the binding target
-    Duration share = Duration(0);   // dominant phase duration
+    Duration excess = Duration(0);  // of the observed tail above the binding target
+    Duration share = Duration(0);   // duration of the phase, summed over the tail samples
     std::string evidence;         // short human summary, never used for decisions
 };
 

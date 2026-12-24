@@ -73,9 +73,13 @@ inline Result<Duration> exact_quantile(const std::vector<Duration>& sorted_ascen
     if (sorted_ascending.empty())
         return Result<Duration>::err(StatusCode::INSUFFICIENT_EVIDENCE, "no samples");
     std::uint64_t n = sorted_ascending.size();
-    double rank_d = std::ceil(p.as_fraction() * static_cast<double>(n));
-    std::uint64_t rank = (rank_d < 1.0) ? 1ULL : static_cast<std::uint64_t>(rank_d);
-    if (rank > n) rank = n;
+    if (!Percentile::validate(p.value()))
+        return Result<Duration>::err(StatusCode::INVALID_INPUT, "invalid percentile");
+    // In integers: 0.999 * 1000 is a little more than 999 in floating point, and its
+    // ceiling would be the next rank.
+    constexpr std::uint64_t kWhole = 1'000'000'000ULL;   // 100% in units of 1e-7 percent
+    const std::uint64_t part = static_cast<std::uint64_t>(std::llround(p.value() * 1e7));
+    const std::uint64_t rank = std::clamp<std::uint64_t>((n / kWhole) * part + ((n % kWhole) * part + kWhole - 1) / kWhole, 1ULL, n);
     return Result<Duration>(sorted_ascending[rank - 1]);
 }
 

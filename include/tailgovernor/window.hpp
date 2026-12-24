@@ -2,8 +2,9 @@
 
 #include <cstdint>
 #include <algorithm>
-#include <vector>
 #include <optional>
+#include <utility>
+#include <vector>
 
 #include "tailgovernor/duration.hpp"
 #include "tailgovernor/quantile.hpp"
@@ -34,6 +35,13 @@ struct WindowConfig {
     Duration window_duration = Duration(5'000'000'000LL);  // 5s
     std::uint64_t fixed_count = 1000;       // ROLLING_COUNT / cap
     std::uint64_t max_samples = 1'000'000;  // hard bound on retained samples
+
+    // The most samples an evaluation of this window can ever see.
+    std::uint64_t capacity() const noexcept {
+        const std::uint64_t held = max_samples > 0 ? max_samples : ~std::uint64_t{0};
+        return mode == WindowMode::ROLLING_COUNT || mode == WindowMode::FIXED_RECENT ? std::min(held, fixed_count) : held;
+    }
+    friend bool operator==(const WindowConfig&, const WindowConfig&) = default;
 };
 
 // A single retained latency sample including the phase evidence needed for
@@ -55,7 +63,7 @@ struct TailSample {
         Phase best = phases[0].phase;
         Duration best_d = phases[0].duration;
         for (std::size_t i = 1; i < phases.size(); ++i) {
-            if (phases[i].duration > best_d) { best_d = phases[i].duration; best = phases[i].phase; }
+            if (phases[i].duration > best_d || (phases[i].duration == best_d && phases[i].phase < best)) { best_d = phases[i].duration; best = phases[i].phase; }
         }
         return best;
     }
@@ -74,16 +82,23 @@ public:
 
     bool empty() const { return samples_.empty(); }
 
-    // Insert a sample. Respects the hard bound (oldest evicted when full).
+    // Insert a sample. Respects the hard bound: when full, the sample captured first
+    // leaves, whenever it arrived.
     // Returns a status for invalid input.
     Status insert(TailSample s) {
         if (s.latency.nanos() < 0)
             return Status(StatusCode::INVALID_INPUT, "negative latency sample");
-        samples_.push_back(std::move(s));
-        if (samples_.size() > cfg_.max_samples && cfg_.max_samples > 0) {
+        if (cfg_.max_samples > 0 && samples_.size() >= cfg_.max_samples) {
+            order();
+            const auto at = std::upper_bound(samples_.begin(), samples_.end(), s.captured_ns,
+                [](std::int64_t t, const TailSample& x) { return t < x.captured_ns; });
+            samples_.insert(at, std::move(s));
             // keep the most recent max_samples
             std::size_t excess = samples_.size() - cfg_.max_samples;
             samples_.erase(samples_.begin(), samples_.begin() + static_cast<std::ptrdiff_t>(excess));
+        } else {
+            ordered_ = ordered_ && (samples_.empty() || samples_.back().captured_ns <= s.captured_ns);
+            samples_.push_back(std::move(s));
         }
         dirty_ = true;
         return Status();
@@ -92,6 +107,7 @@ public:
     // Retreat expired samples per mode given 'now'. Returns the count removed.
     std::size_t prune(std::int64_t now) {
         if (samples_.empty()) return 0;
+        order();
         std::size_t before = samples_.size();
         switch (cfg_.mode) {
             case WindowMode::ROLLING_TIME:
@@ -118,8 +134,7 @@ public:
                 // Retain samples since the last tumbling boundary.
                 std::int64_t interval = cfg_.window_duration.nanos();
                 if (interval <= 0) break;
-                std::int64_t bucket = (now / interval) * interval;
-                std::int64_t cutoff = bucket;
+                const std::int64_t cutoff = now - (now % interval + interval) % interval;
                 samples_.erase(
                     std::remove_if(samples_.begin(), samples_.end(),
                         [cutoff](const TailSample& s) { return s.captured_ns < cutoff; }),
@@ -132,9 +147,9 @@ public:
     }
 
     // Clear all retained samples.
-    void clear() { samples_.clear(); dirty_ = true; }
+    void clear() { samples_.clear(); ordered_ = true; dirty_ = true; }
 
-    // Access in insertion order.
+    // Access; in the order of capture after a prune.
     const std::vector<TailSample>& samples() const { return samples_; }
     const std::vector<TailSample>& samples_pruned(std::int64_t now) { prune(now); return samples_; }
 
@@ -174,6 +189,12 @@ public:
     }
 
 private:
+    // Into the order of capture; equal times keep the order of arrival.
+    void order() {
+        if (ordered_) return;
+        std::stable_sort(samples_.begin(), samples_.end(), [](const TailSample& a, const TailSample& b) { return a.captured_ns < b.captured_ns; });
+        ordered_ = true;
+    }
     void rebuild_sorted() {
         sorted_.clear();
         sorted_.reserve(samples_.size());
@@ -185,6 +206,7 @@ private:
     WindowConfig cfg_;
     std::vector<TailSample> samples_;
     std::vector<Duration> sorted_;
+    bool ordered_ = true;
     bool dirty_ = false;
 };
 

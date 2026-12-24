@@ -23,6 +23,8 @@ target_include_directories(tailgovernor PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:include>)
 target_compile_features(tailgovernor PUBLIC cxx_std_20)
+find_package(Threads REQUIRED)
+target_link_libraries(tailgovernor PUBLIC Threads::Threads)
 if(MSVC)
     target_compile_options(tailgovernor PRIVATE /W4 /WX)
 else()

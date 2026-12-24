@@ -21,10 +21,9 @@ static int cmd_demo() {
     obj.freshness = Duration(3'000'000'000LL); obj.hard = true; obj.recovery_fraction = 0.90;
     TailPolicy pol; pol.id = TailPolicyId(1); pol.generation = TailPolicyGeneration(1); pol.name = "demo";
     pol.objectives.push_back(obj);
-    g.set_policy(pol);
-    g.register_worker(WorkerId(1), WorkerBootId(1));
+    if (!g.set_policy(pol).ok() || !g.register_worker(WorkerId(1), WorkerBootId(1)).ok()) { std::fprintf(stderr, "setup failed\n"); return 1; }
 
-    // 90 fast + 10 slow (queue-dominated) requests -> a p99 tail.
+    // 180 fast + 20 slow (queue-dominated) requests -> a p99 tail.
     for (int i = 0; i < 200; ++i) {
         RequestLatency r;
         r.request_id = RequestId(i + 1); r.request_class = RequestClassId(0);
@@ -38,18 +37,20 @@ static int cmd_demo() {
         r.status = RequestStatus::SUCCESS;
         if (qn > 0) r.phases.push_back({Phase::QUEUE_WAIT, Duration(qn)});
         r.phases.push_back({Phase::EXECUTION, Duration(2'000'000)});
-        g.ingest(r);
+        if (!g.ingest(r).ok()) { std::fprintf(stderr, "ingest failed\n"); return 1; }
     }
     auto ev = g.evaluate(TailObjectiveId(1));
     if (!ev) { std::fprintf(stderr, "evaluate failed\n"); return 1; }
     std::printf("%s", TailExplanation{*ev}.render_markdown().c_str());
     auto dec = g.decide();
-    if (dec) {
+    if (!dec) { std::fprintf(stderr, "decide failed\n"); return 1; }
+    {
         std::printf("would_act: %s\n", dec->would_act ? "true" : "false");
         if (dec->would_act) std::printf("authorized: %s (status %s)\n", to_string(dec->intervention.type), to_string(dec->intervention.status));
         for (const auto& ra : dec->rejected_alternatives) std::printf("rejected: %s -> %s\n", to_string(ra.type), to_string(ra.reason));
+        for (const auto& ra : dec->infeasible_alternatives) std::printf("infeasible: %s -> %s\n", to_string(ra.type), to_string(ra.reason));
     }
-    return 0;
+    return dec->would_act ? 0 : 1;
 }
 
 static int cmd_validate(const std::string& path) {
@@ -64,8 +65,8 @@ static int cmd_validate(const std::string& path) {
 }
 
 int main(int argc, char** argv) {
-    if (argc >= 2 && std::string(argv[1]) == "demo") return cmd_demo();
-    if (argc >= 3 && std::string(argv[1]) == "validate-state") return cmd_validate(argv[2]);
+    if (argc == 2 && std::string(argv[1]) == "demo") return cmd_demo();
+    if (argc == 3 && std::string(argv[1]) == "validate-state") return cmd_validate(argv[2]);
     std::fprintf(stderr, "usage: tailctl demo | validate-state <state-file>\n");
     return 2;
 }
